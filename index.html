@@ -6357,6 +6357,21 @@ function openPanel(){
   if (sc) sc.classList.add('on');
 }
 function closeModal(){ try{ if (typeof closeAll === 'function') closeAll(); }catch(e){} }
+/* 仅当云同步自己的弹窗仍停留在登录/账号/选择视图时，用最新状态重渲染；
+   避免登录后首次同步完成却不跳转，也不覆盖记录编辑等业务弹窗。 */
+function cloudModalActive(){
+  const m = document.getElementById('modal');
+  const card = document.getElementById('modalCard');
+  if (!m || !m.classList.contains('on') || !card) return false;
+  return !!card.querySelector('[data-cs-submit],[data-cs-sync],[data-cs-use-local],[data-cs-use-cloud],[data-cs-upload-empty]');
+}
+function refreshCloudModal(){
+  try{
+    if (!cloudModalActive()) return;
+    if (pendingChoice) renderChoice(pendingChoice);
+    else if (user) renderAccount();
+  }catch(e){}
+}
 
 function headHTML(title, sub){
   return `<div class="modal-h"><div><h2>${title}</h2><div class="meta">${sub||''}</div></div>
@@ -6423,6 +6438,15 @@ function renderAuth(mode){
   bindClose(card);
   card.querySelector('[data-cs-switch]').onclick = ()=>renderAuth(reg?'login':'register');
   card.querySelector('[data-cs-back]').onclick = ()=>renderConfig();
+  const submitBtn = card.querySelector('[data-cs-submit]');
+  const setBusy = (b, label)=>{
+    submitBtn.disabled = !!b;
+    submitBtn.textContent = label || (reg ? '注册并登录' : '登录');
+  };
+  const withTimeout = (p, ms)=>Promise.race([
+    p,
+    new Promise((_, rej)=>{ const e = new Error('LOGIN_TIMEOUT'); e.code = 'LOGIN_TIMEOUT'; setTimeout(()=>rej(e), ms); })
+  ]);
   const submit = async ()=>{
     const email = card.querySelector('#csEmail').value.trim();
     const pwd = card.querySelector('#csPwd').value;
@@ -6430,22 +6454,52 @@ function renderAuth(mode){
     msg.classList.remove('ok'); msg.textContent='';
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ msg.textContent='请输入正确的邮箱'; return; }
     if (!pwd || pwd.length < 6){ msg.textContent='密码至少 6 位'; return; }
+    setBusy(true, reg ? '注册中…' : '登录中…');
+    let loggedIn = false;
     try {
       if (reg){
-        const { data, error } = await sb.auth.signUp({email, password:pwd});
+        const { data, error } = await withTimeout(sb.auth.signUp({email, password:pwd}), 20000);
         if (error) throw error;
-        if (data.session){ /* onAuthStateChange 会进入 afterLogin */ }
+        if (data.session){ loggedIn = true; }
         else {
+          setBusy(false);
           msg.classList.add('ok');
           msg.textContent = '注册成功。若开启了邮箱确认，请先到邮箱点击确认链接，然后登录。';
+          return;
         }
       } else {
-        const { error } = await sb.auth.signInWithPassword({email, password:pwd});
+        const { error } = await withTimeout(sb.auth.signInWithPassword({email, password:pwd}), 20000);
         if (error) throw error;
+        loggedIn = true;
       }
-    } catch(e){ msg.textContent = friendlyErr(e); }
+    } catch(e){
+      const raw = (e && e.message) || '';
+      if (e && e.code === 'LOGIN_TIMEOUT'){
+        msg.textContent = '连接超时：当前网络可能无法访问云服务，请切换 Wi-Fi / 手机流量（电脑可换网络或开代理）后重试。';
+      } else if (/Failed to fetch|NetworkError|load fail|Network request failed/i.test(raw)){
+        msg.textContent = '网络无法连接云服务，请检查网络，或切换 Wi-Fi / 手机流量后重试。';
+      } else {
+        msg.textContent = friendlyErr(e);
+      }
+      setBusy(false);
+      return;
+    }
+    if (!loggedIn){ setBusy(false); return; }
+    // 登录请求已成功：先切换界面给出反馈，首次同步在后台继续，结束后再刷新选择/状态
+    try {
+      const sess = await sb.auth.getSession();
+      if (sess && sess.data && sess.data.session && sess.data.session.user) user = sess.data.session.user;
+    } catch(e){}
+    if (user){
+      try { renderAccount(); } catch(e){}
+      try { afterLogin(); } catch(e){}
+      setTimeout(refreshCloudModal, 1500);
+      setTimeout(refreshCloudModal, 5000);
+    } else {
+      setBusy(false);
+    }
   };
-  card.querySelector('[data-cs-submit]').onclick = submit;
+  submitBtn.onclick = submit;
   card.querySelector('#csPwd').addEventListener('keydown', e=>{ if(e.key==='Enter') submit(); });
 }
 
@@ -6623,6 +6677,8 @@ async function afterLogin(){
         uploadDirtyImages().catch(()=>{});
       }
     }
+    // 首次同步结束后，若云弹窗还开着，主动从登录表单切到账号/冲突选择视图
+    refreshCloudModal();
   })();
   try { await loginPromise; } finally { loginPromise = null; }
 }
