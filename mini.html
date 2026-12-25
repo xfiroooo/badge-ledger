@@ -964,7 +964,7 @@ const source=id=>rows.find(r=>r.id===id);
 const explicitCarName=r=>r?.kind==='buy'?String(r.carName??'').trim():'';
 // 只派生归车索引，不修改明细、手动展示组或出物关联。
 function buildCarIndex(records){
- const matches=new Map(),buckets=new Map(),counts=new Map();
+ const matches=new Map(),buckets=new Map(),counts=new Map(),explicitKeys=new Set(),carDisplay=new Map();
  for(const r of records){
   if(r.kind!=='buy')continue;
   const owner=String(r.owner||'').trim(),type=String(r.type||'').trim();
@@ -977,7 +977,7 @@ function buildCarIndex(records){
   }
   if(!owner)continue;
   // 同一车主明确填写相同车名时，允许多图案、不同周边和不同录入日期。
-  if(car)matches.set(r.id,{name:car,key:JSON.stringify([owner,car])});
+  if(car){const key=JSON.stringify([owner,car]);matches.set(r.id,{name:car,key});explicitKeys.add(key)}
   if(!type||!name||!['本体','特典'].includes(variant))continue;
   const k=JSON.stringify([owner,name,type]);
   if(!buckets.has(k))buckets.set(k,{owner,name,type,dates:new Set(),items:[]});
@@ -1010,7 +1010,25 @@ function buildCarIndex(records){
   const k=matches.get(r.id)?.key;
   if(k)counts.set(k,(counts.get(k)||0)+1);
  }
- return {matches,counts,size:records.length};
+ // Explicit car membership outranks conflicting legacy display groups. Preserve an entire car's
+ // deliberate uniform manual group or whole-car ungrouping; never rewrite the records.
+ const explicitMembers=new Map();
+ for(const r of records){
+  if(r.kind!=='buy')continue;
+  const k=matches.get(r.id)?.key;
+  if(!explicitKeys.has(k))continue;
+  if(!explicitMembers.has(k))explicitMembers.set(k,[]);
+  explicitMembers.get(k).push(r);
+ }
+ for(const [k,members] of explicitMembers){
+  if(members.length<2)continue;
+  const first=members[0].group||'';
+  const uniform=first&&members.every(r=>r.group===first);
+  const allOff=members.every(r=>!r.group&&r.autoGroupOff);
+  const group=uniform?first:allOff?'':AUTO_GROUP_PREFIX+k;
+  for(const r of members)carDisplay.set(r.id,group);
+ }
+ return {matches,counts,carDisplay,size:records.length};
 }
 const carIndexes=new WeakMap();
 function currentCars(){
@@ -1094,10 +1112,15 @@ function restoreGroupView(settings){
 }
 function displayGroupLabel(g){if(!isAutoGroup(g))return g||'';try{return JSON.parse(g.slice(AUTO_GROUP_PREFIX.length))[1]}catch{return '同车'}}
 function displayGroup(r){
- if(r.group)return r.group;
- if(r.kind!=='buy'||r.autoGroupOff)return '';
- const {matches,counts}=currentCars(),k=matches.get(r.id)?.key;
- return k&&counts.get(k)>1?AUTO_GROUP_PREFIX+k:'';
+ if(r.kind==='buy'){
+  const {matches,counts,carDisplay}=currentCars();
+  if(carDisplay.has(r.id))return carDisplay.get(r.id);
+  if(r.group)return r.group;
+  if(r.autoGroupOff)return '';
+  const k=matches.get(r.id)?.key;
+  return k&&counts.get(k)>1?AUTO_GROUP_PREFIX+k:'';
+ }
+ return r.group||'';
 }
 function groupSortValue(entry,key){const [g,rs]=entry;if(g.startsWith('single:'))return rowSortValue(rs[0],key);if(key==='name')return displayGroupLabel(g);if(['qty','amount','a','b','s'].includes(key))return rs.reduce((n,r)=>n+rowSortValue(r,key),0);let vals=rs.map(r=>rowSortValue(r,key));return vals.every(v=>v===vals[0])?vals[0]:typeof vals[0]==='number'?Math.min(...vals):'多种';}
 function filteredRows(){const x=f(),carStages=x.carStage?carStageMap():null;let result=rows.filter(r=>tab==='stock'?ready(r)&&quantity(r).held>0:r.kind===tab&&(x.all||quantity(r).remaining>0));let q=x.q.trim().toLowerCase(),exactOwner=q&&rows.some(r=>r.owner.toLowerCase()===q);result=result.filter(r=>(!q||(exactOwner?r.owner.toLowerCase()===q:[r.name,r.owner,r.note,r.type,r.ip,r.cp,r.group,r.craft,variantOf(r),carName(r)].join(' ').toLowerCase().includes(q)))&&(!x.type||r.type===x.type)&&(!x.variant||(variantOf(r)||'未填写')===x.variant)&&(!x.ip||r.ip===x.ip)&&(!x.cp||r.cp===x.cp)&&(!x.owner||r.owner===x.owner)&&(!x.status||r.status===x.status)&&(!x.carName||(x.carName==='__unassigned'?!carName(r):'car:'+carName(r)===x.carName))&&(!x.carStage||carStages.get(carKey(r))===x.carStage)&&inCarRange(r,x.carRange)&&(!x.mode||r.mode===x.mode)&&(!x.unpaid||unpaidCost(r)>0));return sortList(result,rowSortValue)}
@@ -1523,7 +1546,7 @@ function err(msg){
  else el.scrollIntoView({block:'nearest'});
 }else notify(msg)}
 function saveSource(){let d=draft;const job=sourceImageJobs.get(d),link=$('#source-image-url')?.value.trim();if(job?.pending){imageMessage('图片正在读取，请稍等',true);return}if(link&&job?.appliedURL!==link){imageMessage('请先回车应用图片链接，或清空链接后保存',true);$('#source-image-url')?.focus();return}if(!d.name.trim()||!d.owner.trim()||!Number.isSafeInteger(d.q)||d.q<1||d.q>100000||[d.a,d.b,d.s].some(n=>n<0||!Number.isFinite(n))){err('请填写名称、车主及有效数量和费用');return}let old=d.id?source(d.id):null;if(old){let q=quantity(old);if(d.q<q.sold+q.res){err('原始数量不能少于已出和占用数量');return}if((q.sold||q.res)&&!ready(d)){err('已关联出物，不能取消入库状态');return}}
-if(d.kind==='buy')d.carName=explicitCarName(d);if(!noteCommit(d))return;snapshot();if(!d.id)d.id=uid();if(d._newImage){const newKey=uid();vault={...vault,[newKey]:d._newImage};d.imgKey=newKey;delete d._newImage;delete d.imageCleared;d.image=''}else if(d._clearImage){d.imgKey='';d.image='';d.imageCleared=true}delete d._clearImage;if(old)rows=rows.map(r=>r.id===d.id?clone(d):r);else rows.push(clone(d));closeDialog();notify('记录已更新，库存已重新计算')}
+if(d.kind==='buy'){d.carName=explicitCarName(d);if(d.carName&&d.carName!==explicitCarName(old))delete d.autoGroupOff}if(!noteCommit(d))return;snapshot();if(!d.id)d.id=uid();if(d._newImage){const newKey=uid();vault={...vault,[newKey]:d._newImage};d.imgKey=newKey;delete d._newImage;delete d.imageCleared;d.image=''}else if(d._clearImage){d.imgKey='';d.image='';d.imageCleared=true}delete d._clearImage;if(old)rows=rows.map(r=>r.id===d.id?clone(d):r);else rows.push(clone(d));closeDialog();notify('记录已更新，库存已重新计算')}
 function validateOrder(d){if(!d.lines.length)return '请添加至少一个库存来源';if(new Set(d.lines.map(l=>l.src)).size!==d.lines.length)return '同一库存来源只能添加一次';for(let l of d.lines){if(!Number.isInteger(l.q)||l.q<=0||l.unit<0||!Number.isFinite(l.unit)||l.q>quantity(source(l.src),d.id).available)return '数量无效或超过可出库存，请调整明细'}if([d.post,d.actual,d.fee].some(n=>n<0||!Number.isFinite(n)))return '邮费或手续费无效';if(!['预出中','已取消'].includes(d.stage)&&(!d.buyer.trim()||d.pay==='—'))return '确认交易需填写买家并核实收款状态';if(d.stage==='预出中'&&d.pay!=='—')return '预出不记录收款';if(d.method==='微信直转'&&d.pay==='平台托管')return '微信交易不能标为平台托管';return ''}
 function saveOrder(){let d=draft,old=orders.find(o=>o.id===d.id);const error=validateOrder(d);if(error){err(error);return}if(old?.stage==='已发货'&&old.lines.some(l=>l.returned)&&JSON.stringify(old.lines)!==JSON.stringify(d.lines)){err('已有退货记录，不能直接改动已发货明细');return}if(old?.stage==='已发货'&&d.stage!=='已发货'){err('已发货不能直接退回，需单独处理退款退货');return}if(old&&old.pay!=='—'&&d.stage==='预出中'){err('已付款订单不能退回预出，请先处理取消退款');return}if(!noteCommit(d))return;snapshot();if(d.stage==='已发货')d.shipDate=d.shipDate||localDate();if(d.pay==='已到账')d.paidDate=d.paidDate||localDate();if(!d.id){d.id=uid();orders.push(clone(d))}else orders=orders.map(o=>o.id===d.id?clone(d):o);tab='sell';page='ledger';fs.sell={};delete fs.sell;picked.clear();closeDialog();notify('订单已保存，库存及总览金额已联动')}
 function changeSelection(id,checked){if(checked)picked.add(id);else picked.delete(id);render()}
@@ -1581,7 +1604,7 @@ case 'return-order':{const o=orders.find(x=>x.id===id);draft={id,returned:o.line
 case 'rename-group':groupDialog(g,'rename');break;case 'rename-picked':{let gs=unique((tab==='sell'?orders:rows).filter(r=>picked.has(r.id)).map(r=>tab==='sell'?r.group:displayGroup(r)));if(gs.length!==1){notify('请先选择同一个组内的记录');break}groupDialog(gs[0],'rename');break}
 case 'build-group':groupDialog('','build');break;case 'move-group':groupDialog('','move');break;case 'merge':groupDialog('合并组','merge');break;case 'unmerge':case 'ungroup':snapshot();(tab==='sell'?orders:rows).forEach(r=>{if(picked.has(r.id)){if(a==='unmerge'&&r.mergeDisplay){r.group=r.priorGroup||'';delete r.mergeDisplay;delete r.priorGroup}else if(a==='ungroup'){r.group='';if(r.kind==='buy')r.autoGroupOff=true;delete r.mergeDisplay;delete r.priorGroup}}});render();notify('已取消展示分组，源数据保持不变');break;
 case 'save-group':{let n=draft.group.trim();if(!n){err('请输入组别名称');break}snapshot();let old=b.dataset.old;if(draft.mode==='rename'){if(openGroupsByTab[tab].has(old)){openGroupsByTab[tab].delete(old);openGroupsByTab[tab].add(n)}const targets=new Set((tab==='sell'?orders.filter(r=>r.group===old):groupRecords(old)).map(r=>r.id));(tab==='sell'?orders:rows).forEach(r=>{if(targets.has(r.id))r.group=n})}else (tab==='sell'?orders:rows).forEach(r=>{if(picked.has(r.id)){if(draft.mode==='merge'){r.priorGroup=r.group||'';r.mergeDisplay=true}else{delete r.mergeDisplay;delete r.priorGroup}r.group=n}});f().group=true;closeDialog();notify('组别已更新');break}
-case 'batch-edit':batchDialog();break;case 'save-batch':{let rr=clone(rows),oo=clone(orders);if(tab==='sell'){for(const o of oo.filter(o=>picked.has(o.id))){if(draft.owner.trim())o.buyer=draft.owner;if(draft.note.trim())o.note=draft.note;if(draft.pay){if(o.stage==='预出中'||o.stage==='已取消'||(draft.pay==='平台托管'&&o.method!=='闲鱼平台')){err('存在不允许设置该收款状态的订单');return}o.pay=draft.pay;if(o.pay==='已到账')o.paidDate=o.paidDate||localDate()}}}else for(const r of rr.filter(r=>picked.has(r.id))){for(const k of ['type','owner','ip','cp','craft','status','note'])if(draft[k]?.trim())r[k]=draft[k];if(draft.status==='完车')completePurchasePayment(r);if(draft.variant)r.variant=draft.variant==='__clear'?'':normVariant(draft.variant);if(r.kind==='buy'){if(draft.carClear==='clear')r.carName='';else if(draft.carName?.trim())r.carName=draft.carName.trim()}}try{guardData(rr,oo)}catch(e){err(e.message);break}snapshot();rows=rr;orders=oo;closeDialog();notify('已应用至当前选中记录');break}
+case 'batch-edit':batchDialog();break;case 'save-batch':{let rr=clone(rows),oo=clone(orders);if(tab==='sell'){for(const o of oo.filter(o=>picked.has(o.id))){if(draft.owner.trim())o.buyer=draft.owner;if(draft.note.trim())o.note=draft.note;if(draft.pay){if(o.stage==='预出中'||o.stage==='已取消'||(draft.pay==='平台托管'&&o.method!=='闲鱼平台')){err('存在不允许设置该收款状态的订单');return}o.pay=draft.pay;if(o.pay==='已到账')o.paidDate=o.paidDate||localDate()}}}else for(const r of rr.filter(r=>picked.has(r.id))){for(const k of ['type','owner','ip','cp','craft','status','note'])if(draft[k]?.trim())r[k]=draft[k];if(draft.status==='完车')completePurchasePayment(r);if(draft.variant)r.variant=draft.variant==='__clear'?'':normVariant(draft.variant);if(r.kind==='buy'){if(draft.carClear==='clear')r.carName='';else if(draft.carName?.trim()){r.carName=draft.carName.trim();delete r.autoGroupOff}}}try{guardData(rr,oo)}catch(e){err(e.message);break}snapshot();rows=rr;orders=oo;closeDialog();notify('已应用至当前选中记录');break}
 case 'undo':if(undo.length){redo.push(clone({rows,orders}));let s=undo.pop();rows=s.rows;orders=s.orders;clearHidden();render();notify('已撤销')}break;
 case 'redo':if(redo.length){undo.push(clone({rows,orders}));let s=redo.pop();rows=s.rows;orders=s.orders;clearHidden();render();notify('已重做')}break;
 case 'show-order-selection':notify('选择订单展开即可查看各自明细；已存在真实订单不自动混合');break;
