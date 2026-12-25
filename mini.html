@@ -963,70 +963,32 @@ const source=id=>rows.find(r=>r.id===id);
 // 车是车主发起的具体制作项目；展示折叠组和明细仍独立。
 const explicitCarName=r=>r?.kind==='buy'?String(r.carName??'').trim():'';
 // 只派生归车索引，不修改明细、手动展示组或出物关联。
+// 用户确认的归车口径：车主 + 周边名称；手动车名优先，独立于属性、工艺、类型、日期。
+const normCarLabel=value=>String(value??'').normalize('NFKC').replace(/[•・‧]/g,'·').replace(/\s*·\s*/g,'·').trim();
 function buildCarIndex(records){
- const matches=new Map(),buckets=new Map(),counts=new Map(),explicitKeys=new Set(),carDisplay=new Map();
+ const matches=new Map(),counts=new Map(),carDisplay=new Map(),buckets=new Map();
  for(const r of records){
   if(r.kind!=='buy')continue;
-  const owner=String(r.owner||'').trim(),type=String(r.type||'').trim();
-  const car=explicitCarName(r),variant=variantOf(r),date=String(r.date||'').trim();
-  // Only normalize punctuation and a clearly identified matching edition suffix. Do not infer from common series prefixes.
-  let name=String(r.name||'').normalize('NFKC').replace(/[•・‧]/g,'·').replace(/\s*·\s*/g,'·').trim();
-  if(['本体','特典'].includes(variant)){
-    const suffix=new RegExp('(?:[\\s·:/_-]+'+variant+'|\\('+variant+'\\)|\\['+variant+'\\])$');
-    const n=name.replace(suffix,'').trim();if(n)name=n;
+  const owner=String(r.owner||'').trim(),car=explicitCarName(r),name=normCarLabel(car||r.name);
+  if(!owner||!name)continue;
+  // 明确填写的新车名可将误判的同名记录分为独立车；相同车名则跨不同图案归车。
+  const key=JSON.stringify([owner,name]);
+  if(!buckets.has(key))buckets.set(key,{name,members:[]});
+  buckets.get(key).members.push(r)
+ }
+ for(const [key,{name,members}] of buckets){
+  // 未填写车名的单条项目仍暂按一条一车；出现同名记录后自动成为同一车。
+  if(members.length===1&&!explicitCarName(members[0]))continue;
+  for(const r of members){
+   matches.set(r.id,{name,key});
+   if(!r.group&&!r.autoGroupOff)counts.set(key,(counts.get(key)||0)+1)
   }
-  if(!owner)continue;
-  // 同一车主明确填写相同车名时，允许多图案、不同周边和不同录入日期。
-  if(car){const key=JSON.stringify([owner,car]);matches.set(r.id,{name:car,key});explicitKeys.add(key)}
-  if(!type||!name||!['本体','特典'].includes(variant))continue;
-  const k=JSON.stringify([owner,name,type]);
-  if(!buckets.has(k))buckets.set(k,{owner,name,type,dates:new Set(),items:[]});
-  const bucket=buckets.get(k);
-  if(date)bucket.dates.add(date);
-  bucket.items.push({id:r.id,variant,car,date});
- }
- for(const {owner,name,type,dates,items} of buckets.values()){
-  // 未填日期只在开车日期唯一时参与该批次。多批次时不猜测缺日期的归属。
-  const batches=new Map();
-  for(const item of items){
-   if(!item.date&&dates.size>1)continue;
-   const date=item.date||dates.values().next().value||'';
-   if(!batches.has(date))batches.set(date,[]);
-   batches.get(date).push(item);
-  }
-  for(const [date,peers] of batches){
-   if(!peers.some(x=>x.variant==='本体')||!peers.some(x=>x.variant==='特典'))continue;
-   const cars=new Set(peers.map(x=>x.car).filter(Boolean));
-   // 多个明确车名不能用没填车名的记录串起来。只有未指定的一对可另成一车。
-   if(cars.size>1&&(!peers.some(x=>!x.car&&x.variant==='本体')||!peers.some(x=>!x.car&&x.variant==='特典')))continue;
-   const unassignedPair=peers.some(x=>!x.car&&x.variant==='本体')&&peers.some(x=>!x.car&&x.variant==='特典');
-   const car=cars.size===1&&!unassignedPair?[...cars][0]:'';
-   const match={name:car||name,key:JSON.stringify(car?[owner,car]:[owner,name,type,date])};
-   for(const item of peers)if(!item.car)matches.set(item.id,match);
-  }
- }
- for(const r of records){
-  if(r.kind!=='buy'||r.group||r.autoGroupOff)continue;
-  const k=matches.get(r.id)?.key;
-  if(k)counts.set(k,(counts.get(k)||0)+1);
- }
- // Explicit car membership outranks conflicting legacy display groups. Preserve an entire car's
- // deliberate uniform manual group or whole-car ungrouping; never rewrite the records.
- const explicitMembers=new Map();
- for(const r of records){
-  if(r.kind!=='buy')continue;
-  const k=matches.get(r.id)?.key;
-  if(!explicitKeys.has(k))continue;
-  if(!explicitMembers.has(k))explicitMembers.set(k,[]);
-  explicitMembers.get(k).push(r);
- }
- for(const [k,members] of explicitMembers){
   if(members.length<2)continue;
-  const first=members[0].group||'';
-  const uniform=first&&members.every(r=>r.group===first);
+  // 同车优先于相互冲突的旧展示分组。完整手动组和整车主动取消折叠继续保留。
+  const first=members[0].group||'',uniform=first&&members.every(r=>r.group===first);
   const allOff=members.every(r=>!r.group&&r.autoGroupOff);
-  const group=uniform?first:allOff?'':AUTO_GROUP_PREFIX+k;
-  for(const r of members)carDisplay.set(r.id,group);
+  const group=uniform?first:allOff?'':AUTO_GROUP_PREFIX+key;
+  for(const r of members)carDisplay.set(r.id,group)
  }
  return {matches,counts,carDisplay,size:records.length};
 }
@@ -1513,7 +1475,7 @@ const variantField='<label class="field">本体 / 特典（选填）<select data
 const typeField=selField('周边类型','type',productChoices(),d.type);
 const ownerField=field(d.kind==='buy'?'车主 *':'车主 / 卖家 *','owner',d.owner);
 const nameField=field('周边名称 *','name',d.name);
-const carField='<label class="field">车名（选填）<input data-field="carName" value="'+esc(explicitCarName(d))+'" maxlength="120" placeholder="'+esc(!explicitCarName(d)&&carName(d)?'自动归车：'+carName(d):'同车统一填写，如：系列名／批次')+'" title="同车主填写相同车名可跨图案归组。未填车名时，按名称、类型和开车时间匹配本体与特典。不同批次请填写不同车名。"></label>';
+const carField='<label class="field">车名（选填）<input data-field="carName" value="'+esc(explicitCarName(d))+'" maxlength="120" placeholder="'+esc(!explicitCarName(d)&&carName(d)?'自动归车：'+carName(d):'同车统一填写，如：系列名／批次')+'" title="同车主填写相同车名可跨图案归组；车名优先。未填车名时，同车主、同周边名称自动归车，不限制工艺、类型、属性及日期。误判时填写不同车名即可分开。"></label>';
 const basic='<section class="source-section" aria-labelledby="source-basic-title"><h3 class="sectiontitle" id="source-basic-title">基础信息</h3>'+imageEditor(r)+'<div class="formgrid">'+(d.kind==='buy'?ownerField+carField+nameField+typeField:ownerField+nameField+typeField+variantField)+
 (d.kind==='buy'?variantField:'')+field('工艺 / 规格','craft',d.craft||'')+(d.kind==='buy'?'':field('所属 IP','ip',d.ip))+selField(d.kind==='buy'?'生产状态':'收货状态','status',status,d.status)+field(d.kind==='buy'?'开车时间':'记录日期','date',d.date,'date')+(d.kind==='buy'?field('所属 IP','ip',d.ip):'')+field('CP / 角色属性','cp',d.cp)+noteField(d.note)+noteEditor(d)+'</div></section>';
 const fees='<section class="source-section" aria-labelledby="source-fees-title"><h3 class="sectiontitle" id="source-fees-title">费用与计价</h3><div class="formgrid"><label class="field">计价方式<select data-field="mode"><option value="head" '+(d.mode==='head'?'selected':'')+'>人头摊</option><option value="piece" '+(d.mode==='piece'?'selected':'')+'>个数摊</option></select></label>'+field('原始数量（件） *','q',d.q,'number','min="1" step="1"')+'<label class="field"><span id="stsm-a-label">均摊 '+(d.mode==='head'?'（整笔）':'（单件）')+'</span><input data-field="a" type="number" min="0" step=".01" value="'+(d.a/100)+'"></label>'+'<div class="bulk-fields"><label class="field">大货金额<input id="stsm-bulk-amount" aria-label="大货金额" data-field="b" type="number" min="0" step=".01" value="'+(bulkEntry(d)/100)+'"></label><label class="field">大货计价<select data-field="bulkMode" aria-label="大货计价"><option value="unit" '+(!bulkIsTotal(d)?'selected':'')+'>单件</option><option value="total" '+(bulkIsTotal(d)?'selected':'')+'>整单</option></select></label></div>'+field('邮费（整笔）','s',d.s/100,'number','min="0" step=".01"')+'</div><div class="strip" id="stsm-source-calc"></div></section>';
